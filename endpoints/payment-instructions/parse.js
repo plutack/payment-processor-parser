@@ -14,13 +14,6 @@ module.exports = createHandler({
 
     const response = parseInstructionService(payload);
 
-    if (response.status === 'failed') {
-      return {
-        status: helpers.http_statuses.HTTP_400_BAD_REQUEST,
-        data: response,
-      };
-    }
-
     return {
       status: helpers.http_statuses.HTTP_200_OK,
       data: response,

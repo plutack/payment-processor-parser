@@ -1,40 +1,37 @@
 const validator = require('@app-core/validator');
+const appError = require('@app-core/errors/app-error');
 const { SUPPORTED_CURRENCIES, STATUS_CODES } = require('./constants');
 const { STATUS_MESSAGES } = require('./status-messages');
 
 const spec = `root {
-    accounts[] {
-      id string
-      balance number
-      currency string
-    }
-    instruction string
-  }`;
-
+  accounts[] {
+    id string
+    balance number
+    currency string
+  }
+  instruction string
+}`;
 const parsedSpec = validator.parse(spec);
 
-function createErrorResponse(statusCode, accounts = [], extras = {}) {
+function throwAppErrorResponse({ statusCode, accounts = [], extras = {} }) {
   const statusReason = STATUS_MESSAGES[statusCode] || 'An unknown error occurred';
   const response = {
-    type: null,
-    amount: null,
-    currency: null,
-    debit_account: null,
-    credit_account: null,
-    execute_by: null,
+    type: extras.type || null,
+    amount: extras.amount || null,
+    currency: extras.currency || null,
+    debit_account: extras.debitAccountId || null,
+    credit_account: extras.creditAccountId || null,
+    execute_by: extras.executeBy || null,
     status: 'failed',
     status_reason: statusReason,
     status_code: statusCode,
-    accounts,
+    accounts: accounts.map((acc) => ({
+      ...acc,
+      balance_before: acc.balance,
+    })),
   };
 
-  if (extras.type) response.type = extras.type;
-  if (extras.amount) response.amount = extras.amount;
-  if (extras.currency) response.currency = extras.currency;
-  if (extras.debitAccountId) response.debit_account = extras.debitAccountId;
-  if (extras.creditAccountId) response.credit_account = extras.creditAccountId;
-
-  return response;
+  appError(statusReason, statusCode, { details: response });
 }
 
 function parseInstruction(serviceData) {
@@ -44,7 +41,7 @@ function parseInstruction(serviceData) {
   const tokens = instruction.trim().split(/\s+/);
 
   if (tokens.length === 0 || (tokens[0] !== 'DEBIT' && tokens[0] !== 'CREDIT')) {
-    return createErrorResponse(STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION);
+    throwAppErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION });
   }
 
   const instructionType = tokens[0];
@@ -56,52 +53,35 @@ function parseInstruction(serviceData) {
 
   try {
     if (instructionType === 'DEBIT') {
-      // DEBIT [amount] [currency] FROM ACCOUNT [debitAccountId] FOR CREDIT TO ACCOUNT [creditAccountId] [ON [date]]
-      if (
-        tokens[3] !== 'FROM' ||
-        tokens[4] !== 'ACCOUNT' ||
-        tokens.indexOf('FOR') === -1 ||
-        tokens.indexOf('CREDIT') === -1 ||
-        tokens.indexOf('TO') === -1
-      ) {
-        return createErrorResponse(STATUS_CODES.SYNTAX.MISSING_KEYWORD);
-      }
       const fromIndex = tokens.indexOf('FROM');
       const forIndex = tokens.indexOf('FOR');
+      const toIndex = tokens.indexOf('TO');
+      if (fromIndex === -1 || forIndex === -1 || toIndex === -1) {
+        throwAppErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MISSING_KEYWORD });
+      }
 
       const [, amountStr, currencyStr] = tokens;
       amount = parseInt(amountStr, 10);
-      currency = currencyStr;
+      currency = currencyStr.toUpperCase();
       debitAccountId = tokens.slice(fromIndex + 2, forIndex).join(' ');
       creditAccountId = tokens
-        .slice(
-          tokens.indexOf('TO') + 2,
-          tokens.indexOf('ON') > -1 ? tokens.indexOf('ON') : tokens.length
-        )
+        .slice(toIndex + 2, tokens.indexOf('ON') > -1 ? tokens.indexOf('ON') : tokens.length)
         .join(' ');
     } else {
-      // CREDIT
-      // CREDIT [amount] [currency] TO ACCOUNT [creditAccountId] FOR DEBIT FROM ACCOUNT [debitAccountId] [ON [date]]
-      if (
-        tokens[3] !== 'TO' ||
-        tokens[4] !== 'ACCOUNT' ||
-        tokens.indexOf('FOR') === -1 ||
-        tokens.indexOf('DEBIT') === -1 ||
-        tokens.indexOf('FROM') === -1
-      ) {
-        return createErrorResponse(STATUS_CODES.SYNTAX.MISSING_KEYWORD);
-      }
+      // CREDIT format
       const toIndex = tokens.indexOf('TO');
       const forIndex = tokens.indexOf('FOR');
+      const fromIndex = tokens.indexOf('FROM');
+      if (toIndex === -1 || forIndex === -1 || fromIndex === -1) {
+        throwAppErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MISSING_KEYWORD });
+      }
+
       const [, amountStr, currencyStr] = tokens;
       amount = parseInt(amountStr, 10);
-      currency = currencyStr;
+      currency = currencyStr.toUpperCase();
       creditAccountId = tokens.slice(toIndex + 2, forIndex).join(' ');
       debitAccountId = tokens
-        .slice(
-          tokens.indexOf('FROM') + 2,
-          tokens.indexOf('ON') > -1 ? tokens.indexOf('ON') : tokens.length
-        )
+        .slice(fromIndex + 2, tokens.indexOf('ON') > -1 ? tokens.indexOf('ON') : tokens.length)
         .join(' ');
     }
 
@@ -109,42 +89,48 @@ function parseInstruction(serviceData) {
     if (onIndex > -1) {
       executeBy = tokens[onIndex + 1];
       if (!/^\d{4}-\d{2}-\d{2}$/.test(executeBy)) {
-        return createErrorResponse(STATUS_CODES.DATE.INVALID_FORMAT, accounts, {
-          type: instructionType,
-          amount,
-          currency,
-          debitAccountId,
-          creditAccountId,
+        throwAppErrorResponse({
+          statusCode: STATUS_CODES.DATE.INVALID_FORMAT,
+          accounts,
+          extras: {
+            type: instructionType,
+            amount,
+            currency,
+            debitAccountId,
+            creditAccountId,
+            executeBy,
+          },
         });
       }
     }
   } catch (e) {
-    return createErrorResponse(STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION);
+    if (!e.isApplicationError) {
+      throwAppErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION });
+    }
+    throw e; // already an appError
   }
 
   if (Number.isNaN(amount) || amount <= 0) {
-    return createErrorResponse(STATUS_CODES.AMOUNT.POSITIVE_INTEGER, accounts, {
-      type: instructionType,
-      amount,
-      currency,
-      debitAccountId,
-      creditAccountId,
+    throwAppErrorResponse({
+      statusCode: STATUS_CODES.AMOUNT.POSITIVE_INTEGER,
+      accounts,
+      extras: { type: instructionType, amount, currency, debitAccountId, creditAccountId },
     });
   }
 
   if (!SUPPORTED_CURRENCIES.includes(currency)) {
-    return createErrorResponse(STATUS_CODES.CURRENCY.UNSUPPORTED, accounts, {
-      type: instructionType,
-      amount,
-      currency,
-      debitAccountId,
-      creditAccountId,
+    throwAppErrorResponse({
+      statusCode: STATUS_CODES.CURRENCY.UNSUPPORTED,
+      accounts,
+      extras: { type: instructionType, amount, currency, debitAccountId, creditAccountId },
     });
   }
 
   if (debitAccountId === creditAccountId) {
-    return createErrorResponse(STATUS_CODES.ACCOUNT.SAME_DEBIT_CREDIT, accounts, {
-      type: instructionType,
+    throwAppErrorResponse({
+      statusCode: STATUS_CODES.ACCOUNT.SAME_DEBIT_CREDIT,
+      accounts,
+      extras: { type: instructionType },
     });
   }
 
@@ -152,35 +138,30 @@ function parseInstruction(serviceData) {
   const creditAccount = accounts.find((acc) => acc.id === creditAccountId);
 
   if (!debitAccount || !creditAccount) {
-    return createErrorResponse(STATUS_CODES.ACCOUNT.NOT_FOUND, accounts, {
-      type: instructionType,
-      amount,
-      currency,
-      debitAccountId,
-      creditAccountId,
+    throwAppErrorResponse({
+      statusCode: STATUS_CODES.ACCOUNT.NOT_FOUND,
+      accounts,
+      extras: { type: instructionType, amount, currency, debitAccountId, creditAccountId },
     });
   }
 
   if (debitAccount.currency !== creditAccount.currency) {
-    return createErrorResponse(STATUS_CODES.CURRENCY.MISMATCH, accounts, {
-      type: instructionType,
-      amount,
-      currency,
-      debitAccountId,
-      creditAccountId,
+    throwAppErrorResponse({
+      statusCode: STATUS_CODES.CURRENCY.MISMATCH,
+      accounts,
+      extras: { type: instructionType, amount, currency, debitAccountId, creditAccountId },
     });
   }
 
   if (debitAccount.balance < amount) {
-    return createErrorResponse(STATUS_CODES.ACCOUNT.INSUFFICIENT_FUNDS, accounts, {
-      type: instructionType,
-      amount,
-      currency,
-      debitAccountId,
-      creditAccountId,
+    throwAppErrorResponse({
+      statusCode: STATUS_CODES.ACCOUNT.INSUFFICIENT_FUNDS,
+      accounts,
+      extras: { type: instructionType, amount, currency, debitAccountId, creditAccountId },
     });
   }
 
+  // determine execution status
   let status = 'successful';
   let statusCode = STATUS_CODES.EXECUTION.SUCCESSFUL;
   let statusReason = 'Transaction executed successfully';
@@ -197,19 +178,15 @@ function parseInstruction(serviceData) {
     }
   }
 
-  // select debit and credit accounts, then make shallow copies (avoid mutating original accounts)
+  // make shallow copies for response
   const matched = accounts.filter((acc) => acc.id === debitAccountId || acc.id === creditAccountId);
   const processedAccounts = matched.map((acc) => ({ ...acc }));
 
   if (status === 'successful') {
     processedAccounts.forEach((acc) => {
       acc.balance_before = accounts.find((a) => a.id === acc.id).balance;
-      if (acc.id === debitAccountId) {
-        acc.balance -= amount;
-      }
-      if (acc.id === creditAccountId) {
-        acc.balance += amount;
-      }
+      if (acc.id === debitAccountId) acc.balance -= amount;
+      if (acc.id === creditAccountId) acc.balance += amount;
     });
   } else {
     processedAccounts.forEach((acc) => {
