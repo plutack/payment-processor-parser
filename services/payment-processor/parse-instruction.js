@@ -1,7 +1,7 @@
 const validator = require('@app-core/validator');
 const appError = require('@app-core/errors/app-error');
+const { PaymentProcessorMessages } = require('@app/messages');
 const { SUPPORTED_CURRENCIES, STATUS_CODES } = require('./constants');
-const { STATUS_MESSAGES } = require('./status-messages');
 
 const spec = `root {
   accounts[] {
@@ -14,7 +14,7 @@ const spec = `root {
 const parsedSpec = validator.parse(spec);
 
 function throwAppErrorResponse({ statusCode, accounts = [], extras = {} }) {
-  const statusReason = STATUS_MESSAGES[statusCode] || 'An unknown error occurred';
+  const statusReason = PaymentProcessorMessages[statusCode] || 'An unknown error occurred';
   const response = {
     type: extras.type || null,
     amount: extras.amount || null,
@@ -31,7 +31,7 @@ function throwAppErrorResponse({ statusCode, accounts = [], extras = {} }) {
     })),
   };
 
-  appError(statusReason, statusCode, { details: response });
+  appError(statusReason, statusCode, { context: response });
 }
 
 function parseInstruction(serviceData) {
