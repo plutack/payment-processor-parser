@@ -17,53 +17,152 @@ function parseInstruction(serviceData) {
   const { instruction, accounts } = data;
 
   const tokens = instruction.trim().split(/\s+/);
+  const tokensUpper = tokens.map((t) => t.toUpperCase());
 
-  if (tokens.length === 0 || (tokens[0] !== 'DEBIT' && tokens[0] !== 'CREDIT')) {
+  if (tokens.length === 0 || (tokensUpper[0] !== 'DEBIT' && tokensUpper[0] !== 'CREDIT')) {
     throwPaymentProcessorErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION });
   }
 
-  const instructionType = tokens[0];
+  const instructionType = tokensUpper[0];
   let amount;
   let currency;
   let debitAccountId;
   let creditAccountId;
   let executeBy = null;
 
+  const isPositiveInteger = (str) => {
+    if (!str || str.length === 0) return false;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 48 || code > 57) return false; // 0-9
+    }
+    return true;
+  };
+
+  const isValidAccountId = (str) => {
+    if (!str || str.length === 0) return false;
+    const allowedChars = '-.@';
+    for (let i = 0; i < str.length; i++) {
+      const char = str[i];
+      const code = str.charCodeAt(i);
+      // a-z (97-122), A-Z (65-90), 0-9 (48-57)
+      const isAlphaNumeric =
+        (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+      if (!isAlphaNumeric && !allowedChars.includes(char)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   try {
     if (instructionType === 'DEBIT') {
-      const fromIndex = tokens.indexOf('FROM');
-      const forIndex = tokens.indexOf('FOR');
-      const toIndex = tokens.indexOf('TO');
-      if (fromIndex === -1 || forIndex === -1 || toIndex === -1) {
+      const fromIndex = tokensUpper.indexOf('FROM');
+      const forIndex = tokensUpper.indexOf('FOR');
+      const toIndex = tokensUpper.indexOf('TO');
+
+      // Check for required keywords and their order: DEBIT ... FROM ... FOR CREDIT TO ...
+      // We also need to check 'CREDIT' after 'FOR'
+      const creditIndex = tokensUpper.indexOf('CREDIT', forIndex);
+
+      if (fromIndex === -1 || forIndex === -1 || toIndex === -1 || creditIndex === -1) {
         throwPaymentProcessorErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MISSING_KEYWORD });
       }
 
+      // Verify order: DEBIT < FROM < FOR < CREDIT < TO
+      if (
+        !(fromIndex > 0 && forIndex > fromIndex && creditIndex > forIndex && toIndex > creditIndex)
+      ) {
+        throwPaymentProcessorErrorResponse({
+          statusCode: STATUS_CODES.SYNTAX.INVALID_KEYWORD_ORDER,
+        });
+      }
+
       const [, amountStr, currencyStr] = tokens;
+
+      // Validate amount is positive integer (no decimals)
+      if (!isPositiveInteger(amountStr)) {
+        throwPaymentProcessorErrorResponse({
+          statusCode: STATUS_CODES.AMOUNT.POSITIVE_INTEGER,
+          accounts,
+          extras: { type: instructionType },
+        });
+      }
+
       amount = parseInt(amountStr, 10);
       currency = currencyStr.toUpperCase();
-      debitAccountId = tokens.slice(fromIndex + 2, forIndex).join(' ');
+
+      // Extract Account IDs (case-sensitive)
+      // FROM ACCOUNT [id] ...
+      // We need to handle "ACCOUNT" keyword if present, but requirements say:
+      // DEBIT [amount] [currency] FROM ACCOUNT [account_id] ...
+      // "ACCOUNT" is a keyword.
+
+      const accountKw1 = tokensUpper.indexOf('ACCOUNT', fromIndex);
+      const accountKw2 = tokensUpper.indexOf('ACCOUNT', toIndex);
+
+      if (accountKw1 === -1 || accountKw2 === -1) {
+        throwPaymentProcessorErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MISSING_KEYWORD });
+      }
+
+      debitAccountId = tokens.slice(accountKw1 + 1, forIndex).join(' ');
       creditAccountId = tokens
-        .slice(toIndex + 2, tokens.indexOf('ON') > -1 ? tokens.indexOf('ON') : tokens.length)
+        .slice(
+          accountKw2 + 1,
+          tokensUpper.indexOf('ON') > -1 ? tokensUpper.indexOf('ON') : tokens.length
+        )
         .join(' ');
     } else {
       // CREDIT format
-      const toIndex = tokens.indexOf('TO');
-      const forIndex = tokens.indexOf('FOR');
-      const fromIndex = tokens.indexOf('FROM');
-      if (toIndex === -1 || forIndex === -1 || fromIndex === -1) {
+      // CREDIT [amount] [currency] TO ACCOUNT [account_id] FOR DEBIT FROM ACCOUNT [account_id] ...
+      const toIndex = tokensUpper.indexOf('TO');
+      const forIndex = tokensUpper.indexOf('FOR');
+      const fromIndex = tokensUpper.indexOf('FROM');
+      const debitIndex = tokensUpper.indexOf('DEBIT', forIndex);
+
+      if (toIndex === -1 || forIndex === -1 || fromIndex === -1 || debitIndex === -1) {
         throwPaymentProcessorErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MISSING_KEYWORD });
       }
 
+      // Verify order: CREDIT < TO < FOR < DEBIT < FROM
+      if (!(toIndex > 0 && forIndex > toIndex && debitIndex > forIndex && fromIndex > debitIndex)) {
+        throwPaymentProcessorErrorResponse({
+          statusCode: STATUS_CODES.SYNTAX.INVALID_KEYWORD_ORDER,
+        });
+      }
+
       const [, amountStr, currencyStr] = tokens;
+
+      // Validate amount is positive integer (no decimals)
+      if (!isPositiveInteger(amountStr)) {
+        throwPaymentProcessorErrorResponse({
+          statusCode: STATUS_CODES.AMOUNT.POSITIVE_INTEGER,
+          accounts,
+          extras: { type: instructionType },
+        });
+      }
+
       amount = parseInt(amountStr, 10);
       currency = currencyStr.toUpperCase();
-      creditAccountId = tokens.slice(toIndex + 2, forIndex).join(' ');
+
+      const accountKw1 = tokensUpper.indexOf('ACCOUNT', toIndex);
+      const accountKw2 = tokensUpper.indexOf('ACCOUNT', fromIndex);
+
+      if (accountKw1 === -1 || accountKw2 === -1) {
+        throwPaymentProcessorErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MISSING_KEYWORD });
+      }
+
+      creditAccountId = tokens.slice(accountKw1 + 1, forIndex).join(' ');
       debitAccountId = tokens
-        .slice(fromIndex + 2, tokens.indexOf('ON') > -1 ? tokens.indexOf('ON') : tokens.length)
+        .slice(
+          accountKw2 + 1,
+          tokensUpper.indexOf('ON') > -1 ? tokensUpper.indexOf('ON') : tokens.length
+        )
         .join(' ');
     }
 
-    const onIndex = tokens.indexOf('ON');
+    const onIndex = tokensUpper.indexOf('ON');
     if (onIndex > -1) {
       executeBy = tokens[onIndex + 1];
 
@@ -125,6 +224,15 @@ function parseInstruction(serviceData) {
       throwPaymentProcessorErrorResponse({ statusCode: STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION });
     }
     throw e;
+  }
+
+  // Account ID Validation
+  if (!isValidAccountId(debitAccountId) || !isValidAccountId(creditAccountId)) {
+    throwPaymentProcessorErrorResponse({
+      statusCode: STATUS_CODES.ACCOUNT.INVALID_ID_FORMAT,
+      accounts,
+      extras: { type: instructionType, amount, currency, debitAccountId, creditAccountId },
+    });
   }
 
   if (Number.isNaN(amount) || amount <= 0) {
@@ -196,6 +304,8 @@ function parseInstruction(serviceData) {
   }
 
   // make shallow copies for response
+  // Requirement: "accounts - Array of ONLY the two accounts involved... Must maintain the exact order from the request accounts array"
+  // The current implementation filters from `accounts` (which is the request array), so order is preserved.
   const matched = accounts.filter((acc) => acc.id === debitAccountId || acc.id === creditAccountId);
   const processedAccounts = matched.map((acc) => ({ ...acc }));
 
