@@ -122,7 +122,7 @@ function parseInstruction(serviceData) {
     return createErrorResponse(STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION);
   }
 
-  if (amount.isNan() || amount <= 0) {
+  if (Number.isNaN(amount) || amount <= 0) {
     return createErrorResponse(STATUS_CODES.AMOUNT.POSITIVE_INTEGER, accounts, {
       type: instructionType,
       amount,
