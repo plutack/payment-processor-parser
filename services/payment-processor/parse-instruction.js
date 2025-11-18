@@ -1,4 +1,6 @@
 const validator = require('@app-core/validator');
+const { SUPPORTED_CURRENCIES, STATUS_CODES } = require('./constants');
+const { STATUS_MESSAGES } = require('./status-messages');
 
 const spec = `root {
     accounts[] {
@@ -11,9 +13,8 @@ const spec = `root {
 
 const parsedSpec = validator.parse(spec);
 
-const SUPPORTED_CURRENCIES = ['NGN', 'USD', 'GBP', 'GHS'];
-
-function createErrorResponse(statusReason, statusCode, accounts = [], extras = {}) {
+function createErrorResponse(statusCode, accounts = [], extras = {}) {
+  const statusReason = STATUS_MESSAGES[statusCode] || 'An unknown error occurred';
   const response = {
     type: null,
     amount: null,
@@ -40,13 +41,10 @@ function parseInstruction(serviceData) {
   const data = validator.validate(serviceData, parsedSpec);
   const { instruction, accounts } = data;
 
-  const tokens = instruction
-    .trim()
-    .split(/\s+/)
-    .map((token) => token.toUpperCase());
+  const tokens = instruction.trim().split(/\s+/);
 
   if (tokens.length === 0 || (tokens[0] !== 'DEBIT' && tokens[0] !== 'CREDIT')) {
-    return createErrorResponse('Malformed instruction: unable to parse keywords', 'SY03');
+    return createErrorResponse(STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION);
   }
 
   const instructionType = tokens[0];
@@ -66,7 +64,7 @@ function parseInstruction(serviceData) {
         tokens.indexOf('CREDIT') === -1 ||
         tokens.indexOf('TO') === -1
       ) {
-        return createErrorResponse('Missing required keyword', 'SY01');
+        return createErrorResponse(STATUS_CODES.SYNTAX.MISSING_KEYWORD);
       }
       const fromIndex = tokens.indexOf('FROM');
       const forIndex = tokens.indexOf('FOR');
@@ -91,7 +89,7 @@ function parseInstruction(serviceData) {
         tokens.indexOf('DEBIT') === -1 ||
         tokens.indexOf('FROM') === -1
       ) {
-        return createErrorResponse('Missing required keyword', 'SY01');
+        return createErrorResponse(STATUS_CODES.SYNTAX.MISSING_KEYWORD);
       }
       const toIndex = tokens.indexOf('TO');
       const forIndex = tokens.indexOf('FOR');
@@ -111,7 +109,7 @@ function parseInstruction(serviceData) {
     if (onIndex > -1) {
       executeBy = tokens[onIndex + 1];
       if (!/^\d{4}-\d{2}-\d{2}$/.test(executeBy)) {
-        return createErrorResponse('Invalid date format', 'DT01', accounts, {
+        return createErrorResponse(STATUS_CODES.DATE.INVALID_FORMAT, accounts, {
           type: instructionType,
           amount,
           currency,
@@ -121,11 +119,11 @@ function parseInstruction(serviceData) {
       }
     }
   } catch (e) {
-    return createErrorResponse('Malformed instruction', 'SY03');
+    return createErrorResponse(STATUS_CODES.SYNTAX.MALFORMED_INSTRUCTION);
   }
 
-  if (amount.isNaN() || amount <= 0) {
-    return createErrorResponse('Amount must be a positive integer', 'AM01', accounts, {
+  if (amount.isNan() || amount <= 0) {
+    return createErrorResponse(STATUS_CODES.AMOUNT.POSITIVE_INTEGER, accounts, {
       type: instructionType,
       amount,
       currency,
@@ -135,16 +133,7 @@ function parseInstruction(serviceData) {
   }
 
   if (!SUPPORTED_CURRENCIES.includes(currency)) {
-    return createErrorResponse(
-      `Unsupported currency. Only ${SUPPORTED_CURRENCIES.join(', ')} are supported`,
-      'CU02',
-      accounts,
-      { type: instructionType, amount, currency, debitAccountId, creditAccountId }
-    );
-  }
-
-  if (debitAccountId === creditAccountId) {
-    return createErrorResponse('Debit and credit accounts cannot be the same', 'AC02', accounts, {
+    return createErrorResponse(STATUS_CODES.CURRENCY.UNSUPPORTED, accounts, {
       type: instructionType,
       amount,
       currency,
@@ -153,11 +142,17 @@ function parseInstruction(serviceData) {
     });
   }
 
+  if (debitAccountId === creditAccountId) {
+    return createErrorResponse(STATUS_CODES.ACCOUNT.SAME_DEBIT_CREDIT, accounts, {
+      type: instructionType,
+    });
+  }
+
   const debitAccount = accounts.find((acc) => acc.id === debitAccountId);
   const creditAccount = accounts.find((acc) => acc.id === creditAccountId);
 
   if (!debitAccount || !creditAccount) {
-    return createErrorResponse('Account not found', 'AC03', accounts, {
+    return createErrorResponse(STATUS_CODES.ACCOUNT.NOT_FOUND, accounts, {
       type: instructionType,
       amount,
       currency,
@@ -167,7 +162,7 @@ function parseInstruction(serviceData) {
   }
 
   if (debitAccount.currency !== creditAccount.currency) {
-    return createErrorResponse('Account currency mismatch', 'CU01', accounts, {
+    return createErrorResponse(STATUS_CODES.CURRENCY.MISMATCH, accounts, {
       type: instructionType,
       amount,
       currency,
@@ -177,16 +172,17 @@ function parseInstruction(serviceData) {
   }
 
   if (debitAccount.balance < amount) {
-    return createErrorResponse(
-      `Insufficient funds in debit account. Has ${debitAccount.balance} ${debitAccount.currency}, needs ${amount} ${debitAccount.currency}`,
-      'AC01',
-      accounts,
-      { type: instructionType, amount, currency, debitAccountId, creditAccountId }
-    );
+    return createErrorResponse(STATUS_CODES.ACCOUNT.INSUFFICIENT_FUNDS, accounts, {
+      type: instructionType,
+      amount,
+      currency,
+      debitAccountId,
+      creditAccountId,
+    });
   }
 
   let status = 'successful';
-  let statusCode = 'AP00';
+  let statusCode = STATUS_CODES.EXECUTION.SUCCESSFUL;
   let statusReason = 'Transaction executed successfully';
 
   const now = new Date();
@@ -196,14 +192,14 @@ function parseInstruction(serviceData) {
     const executeDate = new Date(executeBy);
     if (executeDate > now) {
       status = 'pending';
-      statusCode = 'AP02';
+      statusCode = STATUS_CODES.EXECUTION.PENDING;
       statusReason = 'Transaction scheduled for future execution';
     }
   }
 
-  const processedAccounts = accounts
-    .filter((acc) => acc.id === debitAccountId || acc.id === creditAccountId)
-    .map((acc) => ({ ...acc }));
+  // select debit and credit accounts, then make shallow copies (avoid mutating original accounts)
+  const matched = accounts.filter((acc) => acc.id === debitAccountId || acc.id === creditAccountId);
+  const processedAccounts = matched.map((acc) => ({ ...acc }));
 
   if (status === 'successful') {
     processedAccounts.forEach((acc) => {
