@@ -16,7 +16,22 @@ function parseInstruction(serviceData) {
   const data = validator.validate(serviceData, parsedSpec);
   const { instruction, accounts } = data;
 
-  const tokens = instruction.trim().split(/\s+/);
+  const tokens = [];
+  let currentToken = '';
+  for (let i = 0; i < instruction.length; i++) {
+    const char = instruction[i];
+    if (char.trim() === '') {
+      if (currentToken.length > 0) {
+        tokens.push(currentToken);
+        currentToken = '';
+      }
+    } else {
+      currentToken += char;
+    }
+  }
+  if (currentToken.length > 0) {
+    tokens.push(currentToken);
+  }
   const tokensUpper = tokens.map((t) => t.toUpperCase());
 
   if (tokens.length === 0 || (tokensUpper[0] !== 'DEBIT' && tokensUpper[0] !== 'CREDIT')) {
